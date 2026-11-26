@@ -45,6 +45,11 @@ class InvoiceHistoryLookupPage(EstimateHistoryPage):
     # context or browser has been closed".
     INVOICE_PAGE_URL_FRAGMENT = "#/invoicing/invoice-page"
 
+    NOTE_PAD_CANCEL_BUTTON = (
+        "css=.modal-content:has(div[name='close_inv_note_popup']) "
+        "button[name='cancel_stock_details']:visible"
+    )
+
     # An estimate's line-items tab is labeled "Estimate Summary"; once
     # converted to an invoice, PrintSmith relabels the SAME tab "Invoice
     # Summary" — confirmed live. Match either.
@@ -170,6 +175,21 @@ class InvoiceHistoryLookupPage(EstimateHistoryPage):
         self.wait_for_spinner_to_disappear()
 
         self._open_record_with_lock_retry(invoice_id)
+        self.wait_for_spinner_to_disappear()
+
+    def close_note_pad_popup_if_present(self) -> None:
+        # Some invoices open a "Note Pad" modal on load. Its Cancel button
+        # shares name='cancel_stock_details' with the Stock Picker, so scope
+        # it to the modal that holds the Note Pad's close_inv_note_popup.
+        # ":visible" skips any hidden copy of the modal left in the DOM.
+        self.wait_for_spinner_to_disappear()
+        cancel_loc = self._loc(self.NOTE_PAD_CANCEL_BUTTON)
+        if cancel_loc.count() == 0:
+            self._debug("No Note Pad popup; continuing")
+            return
+        cancel_loc = cancel_loc.first
+        self._debug("Note Pad popup detected; clicking Cancel")
+        cancel_loc.click(timeout=self._timeout_ms)
         self.wait_for_spinner_to_disappear()
 
     def _open_record_with_lock_retry(self, invoice_id: str) -> None:

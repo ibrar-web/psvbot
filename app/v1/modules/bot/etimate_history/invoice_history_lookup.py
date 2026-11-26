@@ -202,6 +202,7 @@ def run_invoice_history_lookup_flow(
             _ensure_within_timeout(started_at, current_step)
             history_page.search_and_open_by_invoice_id(invoice_id)
             _debug(f"Invoice record opened. URL: {page.url}")
+            history_page.close_note_pad_popup_if_present()
 
             current_step = "scrape_invoice"
             _ensure_within_timeout(started_at, current_step)
