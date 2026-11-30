@@ -190,6 +190,7 @@ class InvoicePage(BasePage):
                 requirement.get("quantity", ""),
             ),
             "job_charges": requirement.get("job_charges", []),
+            "amended_charges": requirement.get("amended_charges", []),
             "other_charges": requirement.get(
                 "other_charges",
                 requirement.get("other_chrages", []),

@@ -111,6 +111,12 @@ class PsvApi:
             raise RuntimeError(f"PSV API {path} failed: {result['reason']}")
         return result["data"]
 
+    def get(self, path: str) -> Any:
+        result = self.get_many([path], concurrency=1)[0]
+        if not result["ok"]:
+            raise RuntimeError(f"PSV API {path} failed: {result['reason']}")
+        return result["data"]
+
     def get_many(
         self, paths: List[str], concurrency: int
     ) -> List[Dict[str, Any]]:

@@ -6,6 +6,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from app.v1.modules.bot.base_page import BasePage
 from app.v1.modules.bot.config import DEBUG
+from app.v1.modules.bot.pricing_fetch.psv_api import PsvApi
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +17,11 @@ class InvalidStockSearchError(Exception):
 
 class JobDetailsTab(BasePage):
     CHARGE_SEARCH_TIMEOUT_MS = 3000
+    # Charge tree the Add Charge modal loads; each charge node carries its
+    # pricing "method" ("Ask" = Always Ask, price typed in by hand).
+    CHARGE_DEFINITIONS_PATH = "invoice/chargeDefinitions?filterDisableCommands=true"
+    # Always Ask charges tried for a manual amended charge before giving up.
+    MAX_ASK_CHARGE_CANDIDATES = 5
     LAMINATE_COPY_QUANTITY_CHARGES = (
         "Laminate 12 x 18",
         "Laminate 8.5 x 11",
@@ -527,11 +533,16 @@ class JobDetailsTab(BasePage):
                 if isinstance(data, MutableMapping):
                     data["copies_quantity"] = captured_copies_quantity
 
-        if not job_charges:
+        amended_charges = data.get("amended_charges") or []
+        if not job_charges and not amended_charges:
             self._debug("No charges provided; skipping charges modal")
             return
 
-        self._add_new_job_charges(job_charges, copies_quantity=copies_quantity)
+        self._add_new_job_charges(
+            job_charges,
+            copies_quantity=copies_quantity,
+            amended_charges=amended_charges,
+        )
 
     def sublet_price_breakup(self, data: Mapping[str, Any]) -> None:
         """Fill the Sublet price breakup: quantity, then unit cost, then markup.
@@ -577,12 +588,17 @@ class JobDetailsTab(BasePage):
         self.wait_for_spinner_to_disappear()
 
         job_charges = data.get("job_charges") or []
+        amended_charges = data.get("amended_charges") or []
         copies_quantity = self._quantity_text(data.get("copies_quantity"))
-        if not job_charges:
+        if not job_charges and not amended_charges:
             self._debug("No charges provided; skipping charges modal")
             return
 
-        self._add_new_job_charges(job_charges, copies_quantity=copies_quantity)
+        self._add_new_job_charges(
+            job_charges,
+            copies_quantity=copies_quantity,
+            amended_charges=amended_charges,
+        )
 
     def _sublet_decimal_text(self, value: Any) -> str:
         text = str(value if value is not None else "").replace(",", "").strip()
@@ -1180,13 +1196,16 @@ class JobDetailsTab(BasePage):
         ) or []
         return [str(name) for name in names]
 
-    def _filter_existing_charges(self, charges: list) -> list:
-        existing_names = self._read_existing_charge_names()
-        self._debug(f"Charges already on the job: {existing_names}")
-        existing_keys = {self._charge_match_key(name) for name in existing_names}
+    def _filter_existing_charges(
+        self, charges: list, existing_keys: set[str] | None = None
+    ) -> list:
+        if existing_keys is None:
+            existing_keys = self._existing_charge_keys()
 
         remaining = []
         for charge in charges:
+            # An amended charge shows on the grid under its new description
+            # (its charge_name), so both kinds are matched on charge_name.
             term = self._normalize_charge(charge)["charge_name"]
             if term and self._charge_match_key(term) in existing_keys:
                 self._debug(f"Skipping charge already on the job: {term}")
@@ -1194,15 +1213,31 @@ class JobDetailsTab(BasePage):
             remaining.append(charge)
         return remaining
 
-    def _add_new_job_charges(self, charges: list, *, copies_quantity: Any = None) -> None:
+    def _existing_charge_keys(self) -> set[str]:
+        existing_names = self._read_existing_charge_names()
+        self._debug(f"Charges already on the job: {existing_names}")
+        return {self._charge_match_key(name) for name in existing_names}
+
+    def _add_new_job_charges(
+        self,
+        charges: list,
+        *,
+        copies_quantity: Any = None,
+        amended_charges: list | None = None,
+    ) -> None:
         """Open the Add New Charges modal and add only charges not already on the job."""
-        charges = self._filter_existing_charges(charges)
-        if not charges:
+        existing_keys = self._existing_charge_keys()
+        charges = self._filter_existing_charges(charges or [], existing_keys)
+        amended_charges = self._filter_existing_charges(
+            amended_charges or [], existing_keys
+        )
+        if not charges and not amended_charges:
             self._debug("All provided charges already exist on the job; skipping charges modal")
             return
 
         self._open_add_new_charges_modal()
         self._add_job_charges(charges, copies_quantity=copies_quantity)
+        self._add_amended_charges(amended_charges)
         self._debug("Saving selected charges")
         self.wait_for_spinner_to_disappear()
         self.click(self.CHARGES_SAVE_BUTTON)
@@ -1247,6 +1282,96 @@ class JobDetailsTab(BasePage):
                     f"No quantity provided for charge '{term}'; skipping quantity entry"
                 )
             self._confirm_charge_item(term)
+
+    def _add_amended_charges(self, charges: list) -> None:
+        """Add amended charges inside the already-open charges modal.
+
+        An amended charge is searched by its original_name (the catalog
+        charge it was changed from). One with no original_name (a manual
+        charge) uses the first "Always Ask" charge from PSV's charge
+        definitions instead. Either way, after the charge is selected its
+        quantity, price and description are overwritten, the description
+        getting the amended charge_name.
+        """
+        if not charges:
+            return
+
+        for charge in charges:
+            charge_data = self._normalize_amended_charge(charge)
+            description = charge_data["charge_name"]
+            if charge_data["original_name"]:
+                candidates = [charge_data["original_name"]]
+            else:
+                candidates = self._ask_charge_names()[: self.MAX_ASK_CHARGE_CANDIDATES]
+                self._debug(
+                    f"Amended charge '{description}' has no original_name; "
+                    f"using an 'Always Ask' charge"
+                )
+
+            term = next(
+                (name for name in candidates if self._select_charge_from_search(name)),
+                None,
+            )
+            if term is None:
+                self._debug(
+                    f"Skipping amended charge '{description}': no searchable charge "
+                    f"found (tried {candidates})"
+                )
+                continue
+
+            self._debug(
+                f"Amended charge: searched '{term}', setting description='{description}' "
+                f"quantity={charge_data['quantity']!r} price={charge_data['price']!r}"
+            )
+            self._try_fill_optional_charge_quantity(charge_data["quantity"])
+            if not self._fill_charge_input("input[name='price']", charge_data["price"]):
+                self._debug(f"Charge '{term}' does not expose a price field")
+            if not self._fill_charge_input("input[name='chargeDesc']", description):
+                self._debug(f"Charge '{term}' does not expose a description field")
+            self._confirm_charge_item(term)
+
+    def _normalize_amended_charge(self, charge: Any) -> dict[str, Any]:
+        charge_data = self._normalize_charge(charge)
+        original_name = ""
+        if isinstance(charge, Mapping):
+            original_name = str(charge.get("original_name") or "").strip()
+        charge_data["original_name"] = original_name
+        if not charge_data["charge_name"]:
+            charge_data["charge_name"] = original_name
+        return charge_data
+
+    def _ask_charge_names(self) -> list[str]:
+        """Names of the "Always Ask" charges PSV offers in the charges modal,
+        in the order PSV lists them. Same endpoint the modal itself calls
+        when it opens; fetched once per page object.
+        """
+        cached = getattr(self, "_ask_charge_names_cache", None)
+        if cached is not None:
+            return cached
+
+        try:
+            tree = PsvApi(self.page).get(self.CHARGE_DEFINITIONS_PATH)
+        except Exception as exc:
+            self._debug(f"Could not load charge definitions: {exc}")
+            return []
+
+        names: list[str] = []
+        pending = list(reversed(tree if isinstance(tree, list) else []))
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, Mapping):
+                continue
+            if node.get("type") == "Charge" and node.get("method") == "Ask":
+                name = " ".join(str(node.get("data") or node.get("label") or "").split())
+                # "<untitled>" can't be told apart from other untitled
+                # charges in the search box, so it is never used.
+                if name and name.lower() != "<untitled>" and name not in names:
+                    names.append(name)
+            pending.extend(reversed(node.get("children") or []))
+
+        self._debug(f"Found {len(names)} 'Always Ask' charge(s); first: {names[:3]}")
+        self._ask_charge_names_cache = names
+        return names
 
     def _select_charge_from_search(self, term: str) -> bool:
         self._debug(f"Charge search: term={term}")
