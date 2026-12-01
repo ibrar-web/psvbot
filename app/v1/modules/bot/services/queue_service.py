@@ -51,6 +51,10 @@ from app.v1.modules.bot.pricing_fetch.stock_material_pricing import (
     run_stock_material_pricing_flow,
     run_stock_material_refresh_flow,
 )
+from app.v1.modules.bot.pricing_fetch.stock_material_search import (
+    QUERY_KEY,
+    run_stock_material_search_flow,
+)
 from app.v1.modules.bot.task_types import TaskType
 
 logger = logging.getLogger(__name__)
@@ -62,6 +66,7 @@ TASK_HANDLERS = {
     TaskType.STOCK_MATERIAL_PRICING.value: run_stock_material_pricing_flow,
     TaskType.JOB_CHARGES_PRICING.value: run_job_charges_pricing_flow,
     TaskType.STOCK_MATERIAL_REFRESH.value: run_stock_material_refresh_flow,
+    TaskType.STOCK_MATERIAL_SEARCH.value: run_stock_material_search_flow,
     TaskType.JOB_CHARGES_REFRESH.value: run_job_charges_refresh_flow,
     TaskType.JOB_METHODS.value: run_job_methods_flow,
 }
@@ -1065,6 +1070,7 @@ _RESULT_URL_PATH_OVERRIDES = {
     TaskType.STOCK_MATERIAL_PRICING.value: "/api/v1/stock-mapping/job/stock-material-result",
     TaskType.JOB_CHARGES_PRICING.value: "/api/v1/stock-mapping/job/job-charges-result",
     TaskType.STOCK_MATERIAL_REFRESH.value: "/api/v1/stock-mapping/job/stock-material-refresh-result",
+    TaskType.STOCK_MATERIAL_SEARCH.value: "/api/v1/stock-mapping/job/stock-material-search-result",
     TaskType.JOB_CHARGES_REFRESH.value: "/api/v1/stock-mapping/job/job-charges-refresh-result",
     TaskType.JOB_METHODS.value: "/api/v1/stock-mapping/job/job-methods-result",
 }
@@ -1082,6 +1088,7 @@ _PRICING_FETCH_TASK_TYPES = {
     TaskType.STOCK_MATERIAL_PRICING.value,
     TaskType.JOB_CHARGES_PRICING.value,
     TaskType.JOB_METHODS.value,
+    TaskType.STOCK_MATERIAL_SEARCH.value,
     *_PRICING_REFRESH_TASK_TYPES,
 }
 
@@ -1212,6 +1219,9 @@ async def _call_record_result(
         if task_type in _STOCK_MATERIAL_TASK_TYPES:
             # The PSV filter the stock list was fetched with.
             payload[STOCK_FILTER_KEY] = task_payload.get(STOCK_FILTER_KEY)
+        if task_type == TaskType.STOCK_MATERIAL_SEARCH.value:
+            # The material name the stocks were searched for.
+            payload[QUERY_KEY] = task_payload.get(QUERY_KEY)
     else:
         tenant_id = task_payload.get("tenant_id") or (
             task_payload.get("quote") or {}

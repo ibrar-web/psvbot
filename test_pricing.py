@@ -7,6 +7,7 @@ Usage:
     python test_pricing.py --flow stock
     python test_pricing.py --flow charges --id 1 --headless
     python test_pricing.py --flow methods
+    python test_pricing.py --flow search --query "Cougar"
     python test_pricing.py --flow all
 """
 
@@ -25,6 +26,7 @@ FLOW_TASK_TYPES = {
     "stock": "stock_material_pricing",
     "charges": "job_charges_pricing",
     "methods": "job_methods",
+    "search": "stock_material_search",
 }
 
 
@@ -39,6 +41,7 @@ class CaptureHandler(BaseHTTPRequestHandler):
         print(
             f"\nBackend received total_rows={payload.get('total_rows')}, "
             f"failed_rows={payload.get('failed_rows')}, "
+            f"query={payload.get('query')}, "
             f"path={self.path}, "
             f"saved to {result_path}"
         )
@@ -56,6 +59,9 @@ def _parse_args() -> argparse.Namespace:
         "--flow", choices=[*FLOW_TASK_TYPES, "all"], default="stock"
     )
     parser.add_argument("--id", default="1", help="testdata.json payload id")
+    parser.add_argument(
+        "--query", help="Material name for the search flow (overrides testdata)"
+    )
     parser.add_argument("--headless", action="store_true")
     return parser.parse_args()
 
@@ -66,15 +72,21 @@ def _start_capture_server() -> str:
     return f"http://127.0.0.1:{server.server_port}/pricing-result"
 
 
-def _build_envelope(task_type: str, payload_id: str, result_url: str):
+def _build_envelope(
+    task_type: str, payload_id: str, result_url: str, query: str = None
+):
     with TESTDATA_PATH.open(encoding="utf-8") as testdata_file:
         data = json.load(testdata_file)[task_type][payload_id]
     data["BACK_URL_RECORD_RESULT"] = result_url
+    if query:
+        data["query"] = query
     return {"task_type": task_type, "data": data}
 
 
-def _run_task(queue, task_type: str, payload_id: str, result_url: str):
-    envelope = _build_envelope(task_type, payload_id, result_url)
+def _run_task(
+    queue, task_type: str, payload_id: str, result_url: str, query: str = None
+):
+    envelope = _build_envelope(task_type, payload_id, result_url, query)
     task_type, machine_name, payload = queue._extract_task_envelope(envelope)
     credentials = queue._normalize_runtime_credentials(
         queue._extract_psv_credentials(payload, {})
@@ -107,7 +119,9 @@ def main() -> None:
     result_url = _start_capture_server()
     flows = FLOW_TASK_TYPES if args.flow == "all" else [args.flow]
     for flow in flows:
-        _run_task(queue, FLOW_TASK_TYPES[flow], args.id, result_url)
+        _run_task(
+            queue, FLOW_TASK_TYPES[flow], args.id, result_url, args.query
+        )
 
 
 if __name__ == "__main__":

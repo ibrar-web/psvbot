@@ -57,13 +57,20 @@ def stock_filter_of(task_payload: Dict[str, Any]) -> Optional[str]:
 
 
 def _list_request(
-    skip: int, stock_filter: Optional[str], take: int = LIST_PAGE_SIZE
+    skip: int,
+    stock_filter: Optional[str],
+    take: int = LIST_PAGE_SIZE,
+    name_query: Optional[str] = None,
 ) -> Dict[str, Any]:
-    # Same body PSV's grid sends with only the stock_filter toggle on.
+    # Same body PSV's grid sends with only the stock_filter toggle on, and
+    # name_query typed in the Name column filter.
     advance_filters = (
         [{"fieldName": stock_filter, "fieldValue": True}]
         if stock_filter
         else []
+    )
+    name_filters = (
+        [{"fieldName": "name", "fieldValue": name_query}] if name_query else []
     )
     return {
         "gridInfo": {
@@ -72,7 +79,7 @@ def _list_request(
             "take": take,
             "skip": skip,
             "pageSize": 0,
-            "filterList": [],
+            "filterList": name_filters,
             "advanceFilterList": advance_filters,
             "top": 0,
         },
@@ -113,14 +120,17 @@ def _check_stock_filter(api: PsvApi, stock_filter: Optional[str]) -> None:
 
 
 def _fetch_stock_list(
-    api: PsvApi, stock_filter: Optional[str], estimator: str = ""
+    api: PsvApi,
+    stock_filter: Optional[str],
+    estimator: str = "",
+    name_query: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     stocks: List[Dict[str, Any]] = []
     skip = 0
     while True:
         list_page = api.post(
             STOCK_LIST_PATH.format(estimator),
-            _list_request(skip, stock_filter),
+            _list_request(skip, stock_filter, name_query=name_query),
         )
         page_stocks = list_page["stockDefinitionList"]
         stocks.extend(page_stocks)
@@ -128,9 +138,11 @@ def _fetch_stock_list(
         total = list_page["currentTotalResultsCount"]
         if not page_stocks or skip >= total:
             logger.info(
-                "Found %s '%s' stocks for estimator '%s' (PSV reports %s)",
+                "Found %s '%s' stocks named like '%s' for estimator '%s' "
+                "(PSV reports %s)",
                 len(stocks),
                 stock_filter,
+                name_query or "",
                 estimator,
                 total,
             )
@@ -138,11 +150,13 @@ def _fetch_stock_list(
 
 
 def _fetch_stock_estimators(
-    api: PsvApi, stock_filter: Optional[str]
+    api: PsvApi, stock_filter: Optional[str], name_query: Optional[str] = None
 ) -> Dict[int, str]:
     stock_estimators: Dict[int, str] = {}
     for estimator in ESTIMATORS:
-        for stock in _fetch_stock_list(api, stock_filter, estimator):
+        for stock in _fetch_stock_list(
+            api, stock_filter, estimator, name_query
+        ):
             stock_estimators.setdefault(stock["id"], estimator)
     return stock_estimators
 
@@ -209,9 +223,12 @@ def _stock_label(stock: Dict[str, Any]) -> str:
 
 
 def _fetch_stock_details(
-    api: PsvApi, stocks: List[Dict[str, Any]], stock_filter: Optional[str]
+    api: PsvApi,
+    stocks: List[Dict[str, Any]],
+    stock_filter: Optional[str],
+    name_query: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    stock_estimators = _fetch_stock_estimators(api, stock_filter)
+    stock_estimators = _fetch_stock_estimators(api, stock_filter, name_query)
     results = api.get_many(
         [STOCK_DETAILS_PATH.format(stock["id"]) for stock in stocks],
         DETAILS_CONCURRENCY,

@@ -128,6 +128,7 @@ _PRICING_FETCH_TASK_TYPES = {
     TaskType.JOB_CHARGES_PRICING.value,
     TaskType.STOCK_MATERIAL_REFRESH.value,
     TaskType.JOB_CHARGES_REFRESH.value,
+    TaskType.STOCK_MATERIAL_SEARCH.value,
 }
 
 
@@ -141,7 +142,8 @@ async def execute_test_pricing_fetch_task(
         ...,
         description=(
             "'stock_material_pricing', 'job_charges_pricing', "
-            "'stock_material_refresh' or 'job_charges_refresh'"
+            "'stock_material_refresh', 'job_charges_refresh' or "
+            "'stock_material_search'"
         ),
     ),
 ) -> Dict[str, Any]:
