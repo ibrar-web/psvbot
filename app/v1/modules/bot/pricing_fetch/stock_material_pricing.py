@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from playwright.sync_api import Page
 
@@ -150,14 +150,18 @@ def _fetch_stock_list(
 
 
 def _fetch_stock_estimators(
-    api: PsvApi, stock_filter: Optional[str], name_query: Optional[str] = None
+    api: PsvApi,
+    stock_filter: Optional[str],
+    name_queries: Sequence[str] = (),
 ) -> Dict[int, str]:
+    # No name queries means one unfiltered lookup over every stock.
     stock_estimators: Dict[int, str] = {}
     for estimator in ESTIMATORS:
-        for stock in _fetch_stock_list(
-            api, stock_filter, estimator, name_query
-        ):
-            stock_estimators.setdefault(stock["id"], estimator)
+        for name_query in name_queries or (None,):
+            for stock in _fetch_stock_list(
+                api, stock_filter, estimator, name_query
+            ):
+                stock_estimators.setdefault(stock["id"], estimator)
     return stock_estimators
 
 
@@ -226,9 +230,11 @@ def _fetch_stock_details(
     api: PsvApi,
     stocks: List[Dict[str, Any]],
     stock_filter: Optional[str],
-    name_query: Optional[str] = None,
+    name_queries: Sequence[str] = (),
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    stock_estimators = _fetch_stock_estimators(api, stock_filter, name_query)
+    stock_estimators = _fetch_stock_estimators(
+        api, stock_filter, name_queries
+    )
     results = api.get_many(
         [STOCK_DETAILS_PATH.format(stock["id"]) for stock in stocks],
         DETAILS_CONCURRENCY,
