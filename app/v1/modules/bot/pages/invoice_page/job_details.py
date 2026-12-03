@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from collections.abc import Mapping, MutableMapping
 from typing import Any
 
@@ -69,6 +70,12 @@ class JobDetailsTab(BasePage):
     }
     # Kendo string filters apply after a short debounce.
     STOCK_FILTER_SETTLE_MS = 1000
+    # How long Confirm may stay disabled after the row click before the
+    # Playwright-click fallback on that row is tried.
+    STOCK_CONFIRM_ENABLED_TIMEOUT_MS = 15000
+    # Text of the stock row last clicked in the Stock Picker, for the
+    # Confirm fallback.
+    _last_stock_row_text: str = ""
     CHARGES_MODAL = "xpath=//div[@id='charges_popup']"
     CHARGES_SEARCH_INPUT = (
         "xpath=//div[@id='charges_popup']"
@@ -985,6 +992,7 @@ class JobDetailsTab(BasePage):
 
         if not selected_text or selected_text == "__NO_MATCH__":
             return False
+        self._last_stock_row_text = selected_text
         self.wait_for_spinner_to_disappear()
         self._wait_for_stock_row_selected(selected_text)
         return True
@@ -1133,8 +1141,69 @@ class JobDetailsTab(BasePage):
         self.wait_for_spinner_to_disappear()
         confirm_loc = self._loc(self.STOCK_CONFIRM_BUTTON).first
         confirm_loc.wait_for(state="visible", timeout=self._timeout_ms)
+        if not self._wait_for_stock_confirm_enabled(self.STOCK_CONFIRM_ENABLED_TIMEOUT_MS):
+            # On some tenants the JS row click doesn't register as a Kendo
+            # selection, so Confirm stays disabled; a real click does.
+            logger.warning(
+                "Stock Picker Confirm still disabled after row click; "
+                "retrying with Playwright click on row '%s'",
+                self._last_stock_row_text,
+            )
+            self._playwright_click_stock_row(self._last_stock_row_text)
         confirm_loc.click(timeout=self._timeout_ms)
         self.wait_for_spinner_to_disappear()
+
+    def _wait_for_stock_confirm_enabled(self, timeout_ms: int) -> bool:
+        try:
+            self.page.wait_for_function(
+                """() => {
+                    const btn = Array.from(document.querySelectorAll("button[name='save_stock_details']"))
+                      .find(b => b.offsetWidth > 0 && b.offsetHeight > 0);
+                    return !!btn && !btn.disabled && btn.getAttribute("disabled") === null;
+                }""",
+                timeout=timeout_ms,
+            )
+            return True
+        except PlaywrightTimeoutError:
+            return False
+
+    def _playwright_click_stock_row(self, row_text: str) -> None:
+        """Click the Stock Picker row whose name matches row_text with a
+        real Playwright click. Logs and returns if the row isn't found.
+        """
+        target = " ".join((row_text or "").split()).lower()
+        if not target:
+            logger.warning("No stock row text recorded; skipping Playwright row click")
+            return
+        found = self.page.evaluate(
+            """(targetText) => {
+                const btn = Array.from(document.querySelectorAll("button[name='save_stock_details']"))
+                  .find(b => b.offsetWidth > 0 && b.offsetHeight > 0);
+                if (!btn) return false;
+                const modalRoot = btn.closest(".modal-content") || btn.closest(".modal") || document;
+                modalRoot.querySelectorAll("[data-bot-stock-row]")
+                  .forEach(node => node.removeAttribute("data-bot-stock-row"));
+                const cell = Array.from(modalRoot.querySelectorAll(
+                  "tbody[kendogridtablebody] tr td[aria-colindex='1']"
+                )).find(td => td.offsetParent !== null &&
+                  (td.innerText || td.textContent || "").replace(/\\s+/g, " ").trim().toLowerCase() === targetText);
+                if (!cell) return false;
+                cell.setAttribute("data-bot-stock-row", "target");
+                return true;
+            }""",
+            target,
+        )
+        if not found:
+            logger.warning("Stock row '%s' not found for Playwright click", row_text)
+            return
+        row_cell = self.page.locator("[data-bot-stock-row='target']").first
+        row_cell.scroll_into_view_if_needed(timeout=self._timeout_ms)
+        row_cell.click(timeout=self._timeout_ms)
+        self.wait_for_spinner_to_disappear()
+        if self._wait_for_stock_confirm_enabled(self.STOCK_CONFIRM_ENABLED_TIMEOUT_MS):
+            self._debug("Stock Picker Confirm enabled after Playwright row click")
+        else:
+            logger.warning("Stock Picker Confirm still disabled after Playwright row click")
 
     def _cancel_stock_selection(self) -> None:
         self._debug("Cancelling stock picker because no matching stock was found")
@@ -1172,8 +1241,9 @@ class JobDetailsTab(BasePage):
             state="visible", timeout=self._timeout_ms
         )
 
-    def _read_existing_charge_names(self) -> list[str]:
-        """Return the names of charges already listed in the Charges grid.
+    def _read_existing_charge_rows(self) -> list[tuple[str, str]]:
+        """Return (row_id, name) for each charge listed in the Charges grid,
+        in grid order. row_id is the row's "charge_index_N" id.
 
         Selecting a stock (or setting the quantity) can make PrintSmith
         auto-add stock/press level charges asynchronously. Wait briefly
@@ -1185,16 +1255,20 @@ class JobDetailsTab(BasePage):
         # Give PSV a moment to finish rendering auto-added P/S charges.
         self.page.wait_for_timeout(1500)
         self.wait_for_spinner_to_disappear()
-        names = self.page.evaluate(
+        rows = self.page.evaluate(
             """() => Array.from(document.querySelectorAll("div[id^='charge_index_']"))
-                .filter(row => row.offsetParent !== null)
+                .filter(row => /^charge_index_\\d+$/.test(row.id) && row.offsetParent !== null)
                 .map(row => {
                     const nameEl = row.querySelector('.charge_desc_label');
-                    return (nameEl?.textContent || '').trim();
+                    return [row.id, (nameEl?.textContent || '').trim()];
                 })
-                .filter(Boolean)"""
+                .filter(([, name]) => name)"""
         ) or []
-        return [str(name) for name in names]
+        return [(str(row_id), str(name)) for row_id, name in rows]
+
+    def _read_existing_charge_names(self) -> list[str]:
+        """Return the names of charges already listed in the Charges grid."""
+        return [name for _, name in self._read_existing_charge_rows()]
 
     def _filter_existing_charges(
         self, charges: list, existing_keys: set[str] | None = None
@@ -1204,8 +1278,7 @@ class JobDetailsTab(BasePage):
 
         remaining = []
         for charge in charges:
-            # An amended charge shows on the grid under its new description
-            # (its charge_name), so both kinds are matched on charge_name.
+            # Amended charges go through _split_amended_charges instead.
             term = self._normalize_charge(charge)["charge_name"]
             if term and self._charge_match_key(term) in existing_keys:
                 self._debug(f"Skipping charge already on the job: {term}")
@@ -1225,12 +1298,22 @@ class JobDetailsTab(BasePage):
         copies_quantity: Any = None,
         amended_charges: list | None = None,
     ) -> None:
-        """Open the Add New Charges modal and add only charges not already on the job."""
-        existing_keys = self._existing_charge_keys()
+        """Add only charges not already on the job.
+
+        An amended charge whose original_name is already on the job is
+        amended in place (that grid row is edited) instead of being added
+        a second time. The rest go through the Add New Charges modal.
+        """
+        existing_names = self._read_existing_charge_names()
+        self._debug(f"Charges already on the job: {existing_names}")
+        existing_keys = {self._charge_match_key(name) for name in existing_names}
         charges = self._filter_existing_charges(charges or [], existing_keys)
-        amended_charges = self._filter_existing_charges(
-            amended_charges or [], existing_keys
+        to_amend, amended_charges = self._split_amended_charges(
+            amended_charges or [], existing_names
         )
+        for charge_data in to_amend:
+            if not self._amend_existing_charge(charge_data):
+                amended_charges.append(charge_data)
         if not charges and not amended_charges:
             self._debug("All provided charges already exist on the job; skipping charges modal")
             return
@@ -1339,6 +1422,150 @@ class JobDetailsTab(BasePage):
         if not charge_data["charge_name"]:
             charge_data["charge_name"] = original_name
         return charge_data
+
+    def _split_amended_charges(
+        self, charges: list, existing_names: list[str]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Split amended charges into (to_amend, to_add), both normalized.
+
+        - original_name on the job -> amend that row in place. Each grid
+          row is claimed by one amended charge at most, so two amended
+          charges from the same original need two such rows on the job.
+        - new name (charge_name) already on the job -> skipped; it was
+          amended or added on an earlier run.
+        - anything else -> added through the Add New Charges modal.
+        """
+        available = Counter(self._charge_match_key(name) for name in existing_names)
+        to_amend: list[dict[str, Any]] = []
+        to_add: list[dict[str, Any]] = []
+        for charge in charges:
+            charge_data = self._normalize_amended_charge(charge)
+            description = charge_data["charge_name"]
+            new_key = self._charge_match_key(description)
+            original_key = self._charge_match_key(charge_data["original_name"])
+            renamed = bool(original_key) and new_key != original_key
+
+            if renamed and new_key in available:
+                self._debug(f"Skipping charge already on the job: {description}")
+                continue
+            if original_key and available[original_key] > 0:
+                available[original_key] -= 1
+                self._debug(
+                    f"Amended charge '{description}': original "
+                    f"'{charge_data['original_name']}' is already on the job; amending it"
+                )
+                to_amend.append(charge_data)
+                continue
+            if new_key and new_key in available:
+                self._debug(f"Skipping charge already on the job: {description}")
+                continue
+            to_add.append(charge_data)
+        return to_amend, to_add
+
+    def _amend_existing_charge(self, charge_data: Mapping[str, Any]) -> bool:
+        """Edit the first grid row named charge_data["original_name"]: set its
+        quantity, price and description (the amended charge_name), then
+        Confirm and Done. Returns False when no such row is on the job, so
+        the caller can add the charge instead.
+
+        Clicking a row's description opens the same #charges_popup modal as
+        Add New, with that charge expanded: chargeDesc / preset_quantity /
+        price inputs plus a Confirm button (name='update') that stays
+        disabled until a value changes.
+        """
+        original_key = self._charge_match_key(charge_data["original_name"])
+        description = charge_data["charge_name"]
+        # Re-read every time: a Done re-renders the grid, and an amended
+        # row no longer carries its original name, so the next lookup for
+        # the same original lands on the next unamended row.
+        row_id = next(
+            (
+                row_id
+                for row_id, name in self._read_existing_charge_rows()
+                if self._charge_match_key(name) == original_key
+            ),
+            None,
+        )
+        if row_id is None:
+            self._debug(
+                f"Amended charge '{description}': original "
+                f"'{charge_data['original_name']}' no longer on the job; adding it instead"
+            )
+            return False
+
+        self._debug(
+            f"Amending existing charge row {row_id} ('{charge_data['original_name']}'): "
+            f"description='{description}' quantity={charge_data['quantity']!r} "
+            f"price={charge_data['price']!r}"
+        )
+        link = self.page.locator(f"div#{row_id}:visible a.charge-desc").first
+        link.scroll_into_view_if_needed(timeout=self._timeout_ms)
+        link.click(timeout=self._timeout_ms)
+        modal = self._visible_charges_modal()
+        self.wait_for_spinner_to_disappear()
+
+        self._fill_visible_charge_input("input[name='preset_quantity']", charge_data["quantity"])
+        if not self._fill_visible_charge_input("input[name='price']", charge_data["price"]):
+            self._debug(f"Charge row {row_id} does not expose a price field")
+        if not self._fill_visible_charge_input("input[name='chargeDesc']", description):
+            self._debug(f"Charge row {row_id} does not expose a description field")
+
+        confirm_loc = modal.locator("input[name='update'][value='Confirm']:visible").first
+        try:
+            confirm_loc.wait_for(state="visible", timeout=self._timeout_ms)
+            self.page.wait_for_function(
+                """() => Array.from(document.querySelectorAll(
+                        "div#charges_popup input[name='update'][value='Confirm']"))
+                    .some(btn => btn.offsetParent !== null && !btn.disabled)""",
+                timeout=self._timeout_ms,
+            )
+            confirm_loc.click(timeout=self._timeout_ms)
+            self.wait_for_spinner_to_disappear()
+        except PlaywrightTimeoutError:
+            # Confirm only enables once a value differs from what PSV holds,
+            # so a charge that already matches has nothing to confirm.
+            self._debug(
+                f"Confirm stayed disabled for charge row {row_id}; "
+                "values already match, nothing to update"
+            )
+
+        self._debug("Saving amended charge")
+        self.click(self.CHARGES_SAVE_BUTTON)
+        self.wait_for_spinner_to_disappear()
+        self.page.locator("div#charges_popup:visible").first.wait_for(
+            state="hidden", timeout=self._timeout_ms
+        )
+        return True
+
+    def _fill_visible_charge_input(self, selector: str, value: Any) -> bool:
+        """Like _fill_charge_input, but only targets the field that is
+        actually shown. An opened grid row's modal also renders the
+        collapsed forms of the job's other charges, so the first match in
+        the DOM may belong to a different charge.
+        """
+        text = str(value if value is not None else "").strip()
+        if not text:
+            return False
+
+        modal = self._visible_charges_modal()
+        locator = modal.locator(f"{selector}:visible").first
+        if locator.count() == 0:
+            return False
+        locator.click(timeout=self._timeout_ms)
+        locator.fill("")
+        locator.fill(text)
+        locator.press("Tab")
+        locator.evaluate(
+            """(el, newValue) => {
+                el.value = newValue;
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                el.dispatchEvent(new Event("change", { bubbles: true }));
+                el.dispatchEvent(new Event("blur", { bubbles: true }));
+            }""",
+            text,
+        )
+        self.wait_for_spinner_to_disappear()
+        return True
 
     def _ask_charge_names(self) -> list[str]:
         """Names of the "Always Ask" charges PSV offers in the charges modal,
