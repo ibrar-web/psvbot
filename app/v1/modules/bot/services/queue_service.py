@@ -41,6 +41,9 @@ from app.v1.modules.bot.etimate_history.estimate_history_export import (
 from app.v1.modules.bot.etimate_history.invoice_history_lookup import (
     run_invoice_history_lookup_flow,
 )
+from app.v1.modules.bot.etimate_history.product_history_memory import (
+    run_product_history_memory_flow,
+)
 from app.v1.modules.bot.pricing_fetch.job_charges_pricing import (
     run_job_charges_pricing_flow,
     run_job_charges_refresh_flow,
@@ -63,6 +66,7 @@ TASK_HANDLERS = {
     TaskType.CREATE_ESTIMATE.value: run_estimate_flow,
     TaskType.ESTIMATE_HISTORY_EXPORT.value: run_estimate_history_export_flow,
     TaskType.INVOICE_HISTORY_LOOKUP.value: run_invoice_history_lookup_flow,
+    TaskType.PRODUCT_HISTORY_MEMORY.value: run_product_history_memory_flow,
     TaskType.STOCK_MATERIAL_PRICING.value: run_stock_material_pricing_flow,
     TaskType.JOB_CHARGES_PRICING.value: run_job_charges_pricing_flow,
     TaskType.STOCK_MATERIAL_REFRESH.value: run_stock_material_refresh_flow,
@@ -1067,6 +1071,7 @@ def _stringify_dict_keys(value: Any) -> Any:
 _RESULT_URL_PATH_OVERRIDES = {
     TaskType.ESTIMATE_HISTORY_EXPORT.value: "/api/v1/customer-history/job/export-result",
     TaskType.INVOICE_HISTORY_LOOKUP.value: "/api/v1/customer-history/job/invoice-result",
+    TaskType.PRODUCT_HISTORY_MEMORY.value: "/api/v1/customer-history/job/product-memory-result",
     TaskType.STOCK_MATERIAL_PRICING.value: "/api/v1/stock-mapping/job/stock-material-result",
     TaskType.JOB_CHARGES_PRICING.value: "/api/v1/stock-mapping/job/job-charges-result",
     TaskType.STOCK_MATERIAL_REFRESH.value: "/api/v1/stock-mapping/job/stock-material-refresh-result",
@@ -1195,6 +1200,26 @@ async def _call_record_result(
             "invoice_id": task_payload.get("invoice_id") or result.get("invoice_id"),
             "requirements": result.get("job_items"),
             "direct_charges": result.get("direct_charges"),
+        }
+    elif task_type == TaskType.PRODUCT_HISTORY_MEMORY.value:
+        # One entry per requested product: its latest matching estimates,
+        # each with jobs shaped like create_estimate's requirements
+        # (job_method/description/stock_search/size/sides/quantity/
+        # job_charges) plus the press/stock auto_charges kept apart.
+        # "failed" lists estimates PSV wouldn't return (usually locked
+        # by another user).
+        payload = {
+            "queue_id": queue_id,
+            "task_type": task_type,
+            "tenant_id": task_payload.get("tenant_id"),
+            "success": success,
+            "error_message": error_payload,
+            "date_from": result.get("date_from"),
+            "date_to": result.get("date_to"),
+            "limit_per_product": result.get("limit_per_product"),
+            "statuses": result.get("statuses"),
+            "products": result.get("data", []),
+            "failed": result.get("failed", []),
         }
     elif task_type in _PRICING_FETCH_TASK_TYPES:
         # Full pricing snapshot for the tenant: "data" holds every fetched

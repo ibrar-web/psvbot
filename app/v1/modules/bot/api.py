@@ -89,6 +89,7 @@ async def execute_test_task(
 _ESTIMATE_HISTORY_TASK_TYPES = {
     TaskType.ESTIMATE_HISTORY_EXPORT.value,
     TaskType.INVOICE_HISTORY_LOOKUP.value,
+    TaskType.PRODUCT_HISTORY_MEMORY.value,
 }
 
 
@@ -101,7 +102,8 @@ async def execute_test_estimate_history_task(
     case: str = Query(
         ...,
         description=(
-            "task_type keyword: 'estimate_history_export' or 'invoice_history_lookup'"
+            "task_type keyword: 'estimate_history_export', "
+            "'invoice_history_lookup' or 'product_history_memory'"
         ),
     ),
 ) -> Dict[str, Any]:
