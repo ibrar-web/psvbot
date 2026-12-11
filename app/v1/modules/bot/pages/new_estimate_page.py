@@ -225,7 +225,64 @@ class NewEstimatePage(BasePage):
             normalized_job_method = "Digital Color"
 
         self._debug(f"Selecting job method: {normalized_job_method}")
-        selected = self.page.evaluate(
+        selected = self._click_job_method_button(normalized_job_method)
+        # Tenants with many job methods show them a page at a time, and only
+        # the current page's buttons are in the DOM: page forward with the
+        # right arrow, then back with the left one, until the button shows.
+        for direction in ("next", "back"):
+            while not selected and self._turn_job_method_page(direction):
+                selected = self._click_job_method_button(normalized_job_method)
+        if not selected:
+            raise ValueError(f"Unable to find job method button: {normalized_job_method}")
+        self.wait_for_spinner_to_disappear()
+
+        # Click Next only if the button is present and enabled
+        next_loc = self._loc(self.NEXT_STEP_BUTTON)
+        if next_loc.count() > 0 and next_loc.first.is_enabled():
+            self._debug("Next button is enabled; clicking Next")
+            next_loc.first.click()
+            self.wait_for_spinner_to_disappear()
+
+    def _turn_job_method_page(self, direction: str) -> bool:
+        """Click the job method picker's next/back arrow and wait for its
+        buttons to change. False when that arrow is hidden (no more pages).
+        """
+        turned = self.page.evaluate(
+            """(direction) => {
+                const group = document.querySelector("kendo-buttongroup[name='job_method_value']");
+                const row = group && group.closest(".job_method");
+                const arrow = row && row.querySelector(
+                    direction === "next" ? "a.dot-next-arrow-icon" : "a.dot-back-arrow-icon"
+                );
+                if (!arrow || arrow.hidden || arrow.getClientRects().length === 0) return null;
+                const titles = Array.from(group.querySelectorAll("button"))
+                    .map(b => b.getAttribute("title")).join("|");
+                arrow.click();
+                return titles;
+            }""",
+            direction,
+        )
+        if turned is None:
+            return False
+        self._debug(f"Job method not on this page; turning job method page ({direction})")
+        try:
+            self.page.wait_for_function(
+                """(before) => {
+                    const titles = Array.from(document.querySelectorAll(
+                        "kendo-buttongroup[name='job_method_value'] button"
+                    )).map(b => b.getAttribute("title")).join("|");
+                    return titles !== before;
+                }""",
+                arg=turned,
+                timeout=5000,
+            )
+        except PlaywrightTimeoutError:
+            self._debug("Job method page did not change after clicking the arrow")
+            return False
+        return True
+
+    def _click_job_method_button(self, normalized_job_method: str) -> bool:
+        return bool(self.page.evaluate(
             """(jobMethod) => {
                 const normalize = value => (value || "")
                     .replace(/\\s+/g, " ")
@@ -248,17 +305,7 @@ class NewEstimatePage(BasePage):
                 return true;
             }""",
             normalized_job_method,
-        )
-        if not selected:
-            raise ValueError(f"Unable to find job method button: {normalized_job_method}")
-        self.wait_for_spinner_to_disappear()
-
-        # Click Next only if the button is present and enabled
-        next_loc = self._loc(self.NEXT_STEP_BUTTON)
-        if next_loc.count() > 0 and next_loc.first.is_enabled():
-            self._debug("Next button is enabled; clicking Next")
-            next_loc.first.click()
-            self.wait_for_spinner_to_disappear()
+        ))
 
     def _wait_for_invoice_page(self) -> None:
         self._debug("Waiting for invoice page navigation")

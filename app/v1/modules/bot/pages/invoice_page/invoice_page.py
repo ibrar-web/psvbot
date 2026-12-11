@@ -202,6 +202,7 @@ class InvoicePage(BasePage):
             "estimator": requirement.get("estimator", ""),
             "agent_total": requirement.get("total", ""),
             "vendor_name": requirement.get("vendor_name", ""),
+            "sublet": requirement.get("sublet") or {},
             "parts": requirement.get("parts", []),
         }
 
@@ -347,13 +348,29 @@ class InvoicePage(BasePage):
         job_details_tab: JobDetailsTab,
         job_data: Dict[str, Any],
     ) -> None:
-        """Sublet: same Job Details form, fewer steps.
-        """
-        self._debug("Completing Job Details tab for Sublet job method")
-        job_details_tab.wait_until_active(job_method="sublet")
-        job_details_tab.fill_job_description(job_data, job_method="sublet")
-        job_details_tab.select_vendor(job_data.get("vendor_name", ""))
-        job_details_tab.sublet_price_breakup(job_data)
+        """Sublet family (Sublet, Sublet Signs, ...): the outside-job form."""
+        job_method = self._sublet_job_method(job_data)
+        self._debug(f"Completing Job Details tab for {job_method} job method")
+        job_details_tab.wait_until_active(job_method=job_method)
+        self._fill_sublet_form(job_details_tab, job_data, job_method)
+
+    @staticmethod
+    def _sublet_job_method(data: Dict[str, Any]) -> str:
+        """The payload's sublet job method; every one starts with "Sublet"."""
+        method = " ".join(str(data.get("job_method") or "").split())
+        return method if method.lower().startswith("sublet") else "Sublet"
+
+    def _fill_sublet_form(
+        self,
+        job_details_tab: JobDetailsTab,
+        data: Dict[str, Any],
+        job_method: str,
+    ) -> None:
+        sublet = data.get("sublet") or {}
+        job_details_tab.fill_job_description(data, job_method=job_method)
+        job_details_tab.select_vendor(sublet.get("vendor_name") or data.get("vendor_name", ""))
+        job_details_tab.fill_sublet_notes(sublet.get("notes", ""))
+        job_details_tab.sublet_price_breakup(data)
 
     def _complete_multipart_job_details(
         self,
@@ -416,10 +433,9 @@ class InvoicePage(BasePage):
             )
             return
         if method.startswith("sublet"):
-            job_details_tab.wait_until_job_parts_active(job_method="sublet")
-            job_details_tab.fill_job_description(part_data, job_method="sublet")
-            job_details_tab.select_vendor(part_data.get("vendor_name", ""))
-            job_details_tab.sublet_price_breakup(part_data)
+            job_method = self._sublet_job_method(part_data)
+            job_details_tab.wait_until_job_parts_active(job_method=job_method)
+            self._fill_sublet_form(job_details_tab, part_data, job_method)
             return
 
         job_details_tab.wait_until_job_parts_active(job_method=method)

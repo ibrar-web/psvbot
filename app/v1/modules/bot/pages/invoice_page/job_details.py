@@ -44,6 +44,10 @@ class JobDetailsTab(BasePage):
         "xpath=//textarea[@name='outside-descriptionField'] | "
         "//app-expandable-textarea[@name='outside-descriptionField']//textarea"
     )
+    SUBLET_NOTES_INPUT = (
+        "xpath=//textarea[@name='outside-jobnotesField'] | "
+        "//app-expandable-textarea[@name='outside-jobnotesField']//textarea"
+    )
     SUBLET_VENDOR_LABEL = (
         "xpath=//label[contains(@class,'dot-form__label') and normalize-space()='Vendor']"
     )
@@ -89,6 +93,7 @@ class JobDetailsTab(BasePage):
     QTY_INPUT = "#qty-label-ctext"
     SUBLET_QTY_INPUT = "xpath=//input[@name='qty-label-ctext']"
     SUBLET_UNIT_COST_INPUT = "xpath=//input[@name='unit_cost']"
+    SUBLET_TOTAL_COST_INPUT = "xpath=//input[@name='total_cost']"
     SUBLET_MARKUP_INPUT = "xpath=//input[@name='markup']"
     CHARGES_ONLY_DESCRIPTION_INPUT = (
         "xpath=//textarea[@name='charges-descriptionField'] | "
@@ -551,48 +556,55 @@ class JobDetailsTab(BasePage):
             amended_charges=amended_charges,
         )
 
-    def sublet_price_breakup(self, data: Mapping[str, Any]) -> None:
-        """Fill the Sublet price breakup: quantity, then unit cost, then markup.
+    def fill_sublet_notes(self, notes: Any) -> None:
+        """Fill the Sublet form's own Notes field (separate from Description)."""
+        notes = str(notes or "").strip()
+        if not notes:
+            self._debug("Sublet: no notes provided; skipping Notes field")
+            return
+        self._debug(f"Sublet: setting notes: {notes}")
+        self.wait_for_spinner_to_disappear()
+        notes_loc = self._loc(self.SUBLET_NOTES_INPUT).first
+        notes_loc.wait_for(state="visible", timeout=self._timeout_ms)
+        notes_loc.fill(notes)
+        self.wait_for_spinner_to_disappear()
 
-        - price_breakup_quantity: filled as an integer into the qty field
-        - agent_total: filled as a 2-decimal float into the unit_cost field
-        - markup: always filled with 2.00
+    def sublet_price_breakup(self, data: Mapping[str, Any]) -> None:
+        """Fill the Sublet price breakup from the payload's "sublet" block:
+        quantity, then cost, then markup, then the job charges.
+
+        - price_breakup_quantity: integer, into Quantity
+        - sublet.unit_cost, when given, into Unit Cost
+        - sublet.total_cost, when given, into Total Cost (after Unit Cost,
+          so the backend's total is what stays when both are sent)
+        - sublet.markup: typed into Markup as sent, e.g. 2 -> 2.00
+          (left at PSV's default when not sent)
         """
+        sublet = data.get("sublet") or {}
         quantity = self._sublet_int_text(data.get("price_breakup_quantity"))
-        unit_cost = self._sublet_decimal_text(data.get("agent_total"))
+        unit_cost = self._sublet_decimal_text(sublet.get("unit_cost"))
+        total_cost = self._sublet_decimal_text(sublet.get("total_cost"))
+        markup = self._sublet_decimal_text(sublet.get("markup"))
 
         if quantity:
-            self._debug(f"Sublet: setting quantity: {quantity}")
-            qty_loc = self._loc(self.SUBLET_QTY_INPUT).first
-            qty_loc.wait_for(state="visible", timeout=self._timeout_ms)
-            qty_loc.click()
-            qty_loc.fill("")
-            qty_loc.fill(quantity)
-            qty_loc.press("Enter")
-            self.wait_for_spinner_to_disappear()
+            self._set_sublet_field(self.SUBLET_QTY_INPUT, quantity, "quantity")
         else:
             self._debug("Sublet: no quantity provided; skipping quantity field")
 
         if unit_cost:
-            self._debug(f"Sublet: setting unit cost: {unit_cost}")
-            unit_cost_loc = self._loc(self.SUBLET_UNIT_COST_INPUT).first
-            unit_cost_loc.wait_for(state="visible", timeout=self._timeout_ms)
-            unit_cost_loc.click()
-            unit_cost_loc.fill("")
-            unit_cost_loc.fill(unit_cost)
-            unit_cost_loc.press("Enter")
-            self.wait_for_spinner_to_disappear()
+            self._set_sublet_field(self.SUBLET_UNIT_COST_INPUT, unit_cost, "unit cost")
         else:
-            self._debug("Sublet: no total provided; skipping unit cost field")
+            self._debug("Sublet: no unit cost provided; skipping Unit Cost field")
 
-        self._debug("Sublet: setting markup: 2.00")
-        markup_loc = self._loc(self.SUBLET_MARKUP_INPUT).first
-        markup_loc.wait_for(state="visible", timeout=self._timeout_ms)
-        markup_loc.click()
-        markup_loc.fill("")
-        markup_loc.fill("2.00")
-        markup_loc.press("Enter")
-        self.wait_for_spinner_to_disappear()
+        if total_cost:
+            self._set_sublet_field(self.SUBLET_TOTAL_COST_INPUT, total_cost, "total cost")
+        else:
+            self._debug("Sublet: no total cost provided; skipping Total Cost field")
+
+        if markup:
+            self._set_sublet_field(self.SUBLET_MARKUP_INPUT, markup, "markup")
+        else:
+            self._debug("Sublet: no markup provided; leaving PSV's default markup")
 
         job_charges = data.get("job_charges") or []
         amended_charges = data.get("amended_charges") or []
@@ -606,6 +618,16 @@ class JobDetailsTab(BasePage):
             copies_quantity=copies_quantity,
             amended_charges=amended_charges,
         )
+
+    def _set_sublet_field(self, selector: str, value: str, field_name: str) -> None:
+        self._debug(f"Sublet: setting {field_name}: {value}")
+        field_loc = self._loc(selector).first
+        field_loc.wait_for(state="visible", timeout=self._timeout_ms)
+        field_loc.click()
+        field_loc.fill("")
+        field_loc.fill(value)
+        field_loc.press("Enter")
+        self.wait_for_spinner_to_disappear()
 
     def _sublet_decimal_text(self, value: Any) -> str:
         text = str(value if value is not None else "").replace(",", "").strip()

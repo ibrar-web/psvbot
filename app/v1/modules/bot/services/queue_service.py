@@ -616,6 +616,7 @@ def _build_bot_quote_record(
                 ),
                 "total": requirement.get("total", ""),
                 "vendor_name": requirement.get("vendor_name", ""),
+                "sublet": requirement.get("sublet") or {},
                 "date": requirement.get(
                     "date",
                     requirement.get("wanted_date", requirement.get("due_date", "")),
