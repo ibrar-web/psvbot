@@ -17,6 +17,9 @@ from app.v1.modules.bot.pages.invoice_page.job_details import (
 
 logger = logging.getLogger(__name__)
 
+# PSV estimators (lower-cased) whose jobs use the Sublet (outside-job) form.
+SUBLET_ESTIMATORS = frozenset({"outsideservices", "generalmerchandise"})
+
 
 class InvoicePage(BasePage):
     ACCOUNT_INFORMATION_TAB = (
@@ -327,7 +330,7 @@ class InvoicePage(BasePage):
         method = (job_data.get("job_method") or "").strip().lower()
         estimator = (job_data.get("estimator") or "").strip().lower()
         self._debug(f"Job Details dispatch: job_method='{method}', estimator='{estimator}'")
-        if estimator == "outsideservices":
+        if estimator in SUBLET_ESTIMATORS:
             self._complete_sublet_job_details(job_details_tab, job_data)
             return
         if method == "multi-part":
