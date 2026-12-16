@@ -1,4 +1,5 @@
 import logging
+import re
 from collections import Counter
 from collections.abc import Mapping, MutableMapping
 from typing import Any
@@ -72,6 +73,23 @@ class JobDetailsTab(BasePage):
         "finish": ("finish",),
         "parent_size": ("parent size", "size"),
     }
+    # stock_attributes key -> checkbox label in the "Customize Columns"
+    # overlay, used to show a column some tenants hide (e.g. Weight/Size).
+    STOCK_ATTRIBUTE_COLUMN_OPTIONS = {
+        "weight": "Weight",
+        "thickness": "Thickness",
+        "color": "Color",
+        "finish": "Finish",
+        "parent_size": "Size",
+    }
+    STOCK_CUSTOMIZE_COLUMNS_BUTTON = (
+        "xpath=//div[contains(@class,'stock_picker_header')]"
+        "//button[normalize-space()='Customize Columns']"
+    )
+    # PrimeNG overlay appended to <body> when Customize Columns is clicked.
+    STOCK_COLUMNS_OVERLAY = "css=div.ui-overlaypanel:visible"
+    # How long a newly shown column may take to render its filter cell.
+    STOCK_COLUMN_SHOWN_TIMEOUT_MS = 10000
     # Kendo string filters apply after a short debounce.
     STOCK_FILTER_SETTLE_MS = 1000
     # How long Confirm may stay disabled after the row click before the
@@ -378,6 +396,9 @@ class JobDetailsTab(BasePage):
             return
 
         self._open_stock_picker()
+        # A hidden attribute column has no filter, which would let PSV's
+        # default variant win (e.g. 80# instead of 100 lb Gloss Cover).
+        self._show_stock_attribute_columns(data.get("stock_attributes"))
         # Filters left over from a previous stock search would otherwise
         # narrow this one.
         self._clear_stock_attribute_filters()
@@ -1071,6 +1092,76 @@ class JobDetailsTab(BasePage):
                 f"{self.STOCK_ATTRIBUTE_COLUMNS[key]}; visible headers: {result}"
             )
         return False
+
+    def _show_stock_attribute_columns(self, stock_attributes: Any) -> None:
+        """Turn on, via Customize Columns, every attribute column that has
+        a value to filter by but isn't shown. PSV saves the choice for the
+        user, so the columns are left on.
+        """
+        if not isinstance(stock_attributes, Mapping):
+            return
+        missing = [
+            key
+            for key in self.STOCK_ATTRIBUTE_COLUMN_OPTIONS
+            if self._stock_filter_value(stock_attributes.get(key))
+            and not self._mark_stock_filter_input(key)
+        ]
+        if not missing:
+            return
+        labels = [self.STOCK_ATTRIBUTE_COLUMN_OPTIONS[key] for key in missing]
+        self._debug(f"Showing hidden Stock Picker columns via Customize Columns: {labels}")
+        try:
+            self._loc(self.STOCK_CUSTOMIZE_COLUMNS_BUTTON).first.click(timeout=self._timeout_ms)
+            overlay = self._loc(self.STOCK_COLUMNS_OVERLAY).last
+            overlay.wait_for(state="visible", timeout=self._timeout_ms)
+            for label in labels:
+                self._check_stock_column_option(overlay, label)
+            overlay.get_by_role("button", name="Save", exact=True).click(timeout=self._timeout_ms)
+            overlay.wait_for(state="hidden", timeout=self._timeout_ms)
+        except Exception:
+            logger.warning("Could not show Stock Picker columns %s", labels, exc_info=True)
+            self._close_stock_columns_overlay()
+            return
+        self.wait_for_spinner_to_disappear()
+        self._wait_for_stock_columns_shown(missing)
+
+    def _check_stock_column_option(self, overlay: Any, label: str) -> None:
+        # Anchored so "Color" doesn't also match "Generic Color".
+        option = overlay.locator(".custom-dropdown-line-item").filter(
+            has=self.page.locator(
+                "label.ui-chkbox-label", has_text=re.compile(rf"^\s*{re.escape(label)}\s*$")
+            )
+        ).first
+        box = option.locator(".ui-chkbox-box").first
+        box.wait_for(state="visible", timeout=self._timeout_ms)
+        if "ui-state-active" in (box.get_attribute("class") or ""):
+            return
+        box.click(timeout=self._timeout_ms)
+        self._debug(f"Checked Customize Columns option '{label}'")
+
+    def _close_stock_columns_overlay(self) -> None:
+        overlay = self._loc(self.STOCK_COLUMNS_OVERLAY)
+        if overlay.count() == 0:
+            return
+        try:
+            overlay.last.get_by_role("button", name="Cancel", exact=True).click(
+                timeout=self._timeout_ms
+            )
+        except Exception:
+            self.page.keyboard.press("Escape")
+
+    def _wait_for_stock_columns_shown(self, keys: list[str]) -> None:
+        deadline_ms = self.STOCK_COLUMN_SHOWN_TIMEOUT_MS
+        step_ms = 500
+        pending = list(keys)
+        while pending and deadline_ms > 0:
+            pending = [key for key in pending if not self._mark_stock_filter_input(key)]
+            if pending:
+                self.page.wait_for_timeout(step_ms)
+                deadline_ms -= step_ms
+        for key in pending:
+            self._mark_stock_filter_input(key, log_miss=True)
+            logger.warning("Stock Picker '%s' column still hidden after Customize Columns", key)
 
     def _apply_stock_attribute_filters(self, stock_attributes: Any) -> bool:
         """Type each stock attribute into its Stock Picker column filter.
