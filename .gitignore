@@ -21,3 +21,6 @@ app/v1/public/
 # VM-only credential file for the development deployment. Should only ever
 # exist on the VM, but ignored here so a local copy can never be committed.
 .env.secrets
+
+# Local development env file: holds credentials, never commit it.
+.env.local
