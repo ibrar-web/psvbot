@@ -1,5 +1,6 @@
 import logging
 import re
+from decimal import Decimal
 from collections import Counter
 from collections.abc import Mapping, MutableMapping
 from typing import Any
@@ -1045,7 +1046,10 @@ class JobDetailsTab(BasePage):
         if value is None or isinstance(value, bool):
             return ""
         if isinstance(value, (int, float)):
-            return f"{value:g}"
+            # Keep every digit the backend sent: repr() is the shortest
+            # text that round-trips the float, and Decimal formatting
+            # writes it positionally (0.00001, not 1e-05).
+            return format(Decimal(repr(value)), "f")
         return " ".join(str(value).split())
 
     def _mark_stock_filter_input(self, key: str, log_miss: bool = False) -> bool:
