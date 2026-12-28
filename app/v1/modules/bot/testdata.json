@@ -695,13 +695,16 @@
         "printsmith_company": "alphagraphics685"
       },
       "products": [
-        "Name Tags",
-        "Banners",
-        "Posters",
-        "Menus",
-        "Brochures"
+        {
+          "name": "banner",
+          "search_terms": ["banner"],
+          "sub_products": [
+            {"name": "Vinyl Banner", "search_terms": ["vinyl banner"]},
+            {"name": "Retractable Banner", "search_terms": ["retractable banner"]}
+          ]
+        }
       ],
-      "limit_per_product": 5
+      "limit_per_sub_product": 5
     },
     "2": {
       "task_type": "product_history_memory",
@@ -721,16 +724,16 @@
           "search_terms": [
             "name tag",
             "badge"
-          ]
+          ],
+          "date_from": "2026-11-01"
         },
-        "Menus"
+        {"name": "Menus", "date_from": "2026-11-01"}
       ],
-      "date_from": "2026-11-01",
       "date_to": "2026-11-30",
       "statuses": [
         "Won"
       ],
-      "limit_per_product": 10
+      "limit_per_sub_product": 10
     }
   }
 }

@@ -1206,7 +1206,8 @@ async def _call_record_result(
         # One entry per requested product: its latest matching estimates,
         # each with jobs shaped like create_estimate's requirements
         # (job_method/description/stock_search/size/sides/quantity/
-        # job_charges) plus the press/stock auto_charges kept apart.
+        # job_charges) plus its sub_product, its sublet costs (null when
+        # not sublet) and the press/stock auto_charges kept apart.
         # "failed" lists estimates PSV wouldn't return (usually locked
         # by another user).
         payload = {
@@ -1215,9 +1216,8 @@ async def _call_record_result(
             "tenant_id": task_payload.get("tenant_id"),
             "success": success,
             "error_message": error_payload,
-            "date_from": result.get("date_from"),
             "date_to": result.get("date_to"),
-            "limit_per_product": result.get("limit_per_product"),
+            "limit_per_sub_product": result.get("limit_per_sub_product"),
             "statuses": result.get("statuses"),
             "products": result.get("data", []),
             "failed": result.get("failed", []),

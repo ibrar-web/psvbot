@@ -65,9 +65,11 @@ def _print_summary(result: Dict[str, Any]) -> None:
                     charge["charge_name"] for charge in job["job_charges"]
                 )
                 print(
-                    f"       {job['job_method']} | qty={job['quantity']} "
+                    f"       [{job['sub_product']}] "
+                    f"{job['job_method']} | qty={job['quantity']} "
                     f"| {job['size']} {job['sides']} | "
-                    f"{job['stock_search']!r} | charges: {charges}"
+                    f"{job['stock_search']!r} | charges: {charges} "
+                    f"| sublet: {job['sublet']}"
                 )
     for failure in result.get("failed") or []:
         print(f"  [FAILED] {failure}")

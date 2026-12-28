@@ -1,7 +1,9 @@
 """Product history memory: for each product (Name Tags, Banners, ...),
 find the latest estimates whose Title matches it and read what they
-used — job method, stock (substrate), size, sides, quantity and job
-charges — so the agent has the tenant's own history as context.
+used — job method, stock (substrate), size, sides, quantity, job
+charges and sublet costs — so the agent has the tenant's own history as
+context. Every job is tagged with the sub-product (Vinyl Banner,
+Retractable Banner, ...) it is, and the limit applies per sub-product.
 
 API-only, no UI clicking: the Estimate History grid and each record are
 read through the same PSV REST calls the web app makes (confirmed live):
@@ -17,11 +19,15 @@ read through the same PSV REST calls the web app makes (confirmed live):
 
 import logging
 import re
+from collections import Counter
 from datetime import date
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from playwright.sync_api import Page
 
+from app.v1.modules.bot.pages.invoice_page.invoice_page import (
+    SUBLET_ESTIMATORS,
+)
 from app.v1.modules.bot.pricing_fetch.flow_runner import (
     FetchResult,
     run_pricing_flow,
@@ -35,14 +41,19 @@ from app.v1.modules.bot.pricing_fetch.psv_api import (
 logger = logging.getLogger(__name__)
 
 PRODUCTS_KEY = "products"
+SUB_PRODUCTS_KEY = "sub_products"
 DATE_FROM_KEY = "date_from"
 DATE_TO_KEY = "date_to"
-LIMIT_KEY = "limit_per_product"
+LIMIT_KEY = "limit_per_sub_product"
 STATUSES_KEY = "statuses"
 
 DEFAULT_PRODUCTS = ["Name Tags", "Banners", "Posters", "Menus", "Brochures"]
-DEFAULT_LIMIT_PER_PRODUCT = 6
-MAX_LIMIT_PER_PRODUCT = 200
+DEFAULT_LIMIT_PER_SUB_PRODUCT = 30
+MAX_LIMIT_PER_SUB_PRODUCT = 200
+# Rows taken from the product's own title search, where sub-products are
+# only known after reading the jobs. Without a cap, a rare sub-product
+# would make the bot open (and lock) the product's whole history.
+MAX_PRODUCT_TITLE_ROWS = 150
 GRID_PAGE_SIZE = 50
 # Bounds how many records are locked at once: each batch is read, then
 # released before the next batch is read.
@@ -56,7 +67,7 @@ GET_ESTIMATE_PATH = (
 UNLOCK_PATH = "invoice/unlockRecords?className={class_name}&id={record_id}"
 
 AUTO_CHARGE_SOURCES = (("fromPress", "press"), ("fromStock", "stock"))
-NO_PRINT_METHODS = ("charges only", "sublet", "multi-part")
+NO_PRINT_METHODS = ("charges only", "multi-part")
 NON_ALNUM = re.compile(r"[^a-z0-9]+")
 
 
@@ -74,7 +85,7 @@ def _default_search_term(product_name: str) -> str:
     return term
 
 
-def _parse_product(raw: Any) -> Optional[Dict[str, Any]]:
+def _parse_named_terms(raw: Any) -> Optional[Dict[str, Any]]:
     if isinstance(raw, str):
         raw = {"name": raw}
     if not isinstance(raw, dict):
@@ -93,9 +104,28 @@ def _parse_product(raw: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def _parse_product(raw: Any) -> Optional[Dict[str, Any]]:
+    product = _parse_named_terms(raw)
+    if product is None:
+        return None
+    details = raw if isinstance(raw, dict) else {}
+    sub_products = [
+        _parse_named_terms(sub_product)
+        for sub_product in details.get(SUB_PRODUCTS_KEY) or []
+    ]
+    return {
+        **product,
+        DATE_FROM_KEY: _parse_date(
+            details.get(DATE_FROM_KEY), DATE_FROM_KEY
+        ),
+        SUB_PRODUCTS_KEY: [sub for sub in sub_products if sub is not None],
+    }
+
+
 def products_of(task_payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Products from the payload ("Banners" or {"name", "search_terms"}),
-    falling back to DEFAULT_PRODUCTS when none are sent.
+    """Products from the payload ("Banners" or {"name", "search_terms",
+    "date_from", "sub_products"}), falling back to DEFAULT_PRODUCTS when
+    none are sent.
     """
     raw_products = task_payload.get(PRODUCTS_KEY) or DEFAULT_PRODUCTS
     products = [_parse_product(raw) for raw in raw_products]
@@ -115,12 +145,12 @@ def _parse_date(value: Any, key: str) -> Optional[date]:
 def _limit_of(task_payload: Dict[str, Any]) -> int:
     raw = task_payload.get(LIMIT_KEY)
     if raw in (None, ""):
-        return DEFAULT_LIMIT_PER_PRODUCT
+        return DEFAULT_LIMIT_PER_SUB_PRODUCT
     try:
         limit = int(raw)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"'{LIMIT_KEY}' must be a number") from exc
-    return max(1, min(limit, MAX_LIMIT_PER_PRODUCT))
+    return max(1, min(limit, MAX_LIMIT_PER_SUB_PRODUCT))
 
 
 def _statuses_of(task_payload: Dict[str, Any]) -> List[str]:
@@ -213,23 +243,45 @@ def _search_term(
     return matches, total
 
 
-def _find_product_estimates(
-    api: PsvApi, product: Dict[str, Any], **search: Any
+def _find_product_rows(
+    api: PsvApi, product: Dict[str, Any], *, limit: int, **search: Any
 ) -> Tuple[List[Dict[str, Any]], int]:
-    """Union of every search term's rows, newest first, capped at limit."""
+    """(grid rows worth reading, newest first; product's total matches).
+
+    Sub-products are searched by their own terms, and the product by its
+    terms too: a title like "Trade show banners" only tells which
+    sub-products it holds in its job descriptions.
+    """
+    sub_products = product[SUB_PRODUCTS_KEY]
+    product_limit = max(
+        limit, min(limit * len(sub_products), MAX_PRODUCT_TITLE_ROWS)
+    )
     by_number: Dict[str, Dict[str, Any]] = {}
     total = 0
     for term in product["search_terms"]:
-        rows, term_total = _search_term(api, term, **search)
+        rows, term_total = _search_term(
+            api, term, limit=product_limit, **search
+        )
         total += term_total
-        for row in rows:
-            by_number.setdefault(str(row.get("invoiceNumber")), row)
-    newest_first = sorted(
-        by_number.values(),
+        by_number.update((str(row.get("invoiceNumber")), row) for row in rows)
+    own_rows = _newest_first(by_number.values())[:product_limit]
+
+    by_number = {str(row.get("invoiceNumber")): row for row in own_rows}
+    for sub_product in sub_products:
+        for term in sub_product["search_terms"]:
+            rows, _ = _search_term(api, term, limit=limit, **search)
+            by_number.update(
+                (str(row.get("invoiceNumber")), row) for row in rows
+            )
+    return _newest_first(by_number.values()), total
+
+
+def _newest_first(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(
+        rows,
         key=lambda row: _psv_date(row.get("orderedDate")) or date.min,
         reverse=True,
     )
-    return newest_first[: search["limit"]], total
 
 
 # ----------------------------------------------------------------------
@@ -282,12 +334,35 @@ def _split_charges(
     return job_charges, auto_charges
 
 
+def _is_sublet(method: Dict[str, Any]) -> bool:
+    # Stores name these methods freely ("Sublet Signs", "Brokered
+    # Services"), so the estimator behind the method decides.
+    estimator = str(method.get("estimator") or "").strip().lower()
+    title = str(method.get("title") or "").strip().lower()
+    return estimator in SUBLET_ESTIMATORS or title.startswith("sublet")
+
+
+def _sublet_entry(
+    job: Dict[str, Any], objects: Dict[str, Dict[str, Any]]
+) -> Dict[str, Any]:
+    # PSV stores 0 for a cost nobody entered.
+    return {
+        "vendor_name": _name_of(job.get("vendor"), objects) or None,
+        "unit_cost": job.get("unitCost") or None,
+        "total_cost": job.get("totalCost") or None,
+        "markup": job.get("markup") or None,
+    }
+
+
 def _job_entry(
     job: Dict[str, Any], objects: Dict[str, Dict[str, Any]]
 ) -> Dict[str, Any]:
     method = resolve_jsog_ref(job.get("pricingMethod"), objects)
     job_method = str(method.get("title") or "").strip()
-    is_print = not job_method.lower().startswith(NO_PRINT_METHODS)
+    is_sublet = _is_sublet(method)
+    is_print = not is_sublet and not job_method.lower().startswith(
+        NO_PRINT_METHODS
+    )
     stock = resolve_jsog_ref(job.get("stock"), objects)
     pricing = resolve_jsog_ref(job.get("pricingRecord"), objects)
     job_charges, auto_charges = _split_charges(job.get("charges"), objects)
@@ -296,11 +371,17 @@ def _job_entry(
         "job_method": job_method,
         "description": str(job.get("description") or "").strip(),
         "stock_search": (
-            _name_of(stock, objects)
+            None
+            if is_sublet
+            else _name_of(stock, objects)
             or " ".join(str(job.get("stockName") or "").split())
         ),
         "quantity": job.get("qtyOrdered"),
-        "size": _name_of(job.get("finishSize"), objects),
+        # The sublet form has no size; PSV leaves an unrelated default
+        # ("3 x 5" on a 10' x 8' banner) in the record.
+        "size": (
+            "" if is_sublet else _name_of(job.get("finishSize"), objects)
+        ),
         "sides": (
             ("Simplex" if job.get("singleSided") else "Duplex")
             if is_print
@@ -309,6 +390,7 @@ def _job_entry(
         "price": pricing.get("totalPrice"),
         "job_charges": job_charges,
         "auto_charges": auto_charges,
+        "sublet": _sublet_entry(job, objects) if is_sublet else None,
     }
     children = [
         resolve_jsog_ref(child, objects) for child in job.get("children") or []
@@ -386,27 +468,39 @@ def _read_batch(
     return fetched, failed
 
 
-def _read_estimates(
-    api: PsvApi, rows_by_number: Dict[str, Dict[str, Any]]
-) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
-    """Read each estimate once (a title can match several products),
-    in small batches so only a few records are locked at a time.
-    """
-    numbers = list(rows_by_number)
-    entries: Dict[str, Dict[str, Any]] = {}
-    failed: List[Dict[str, Any]] = []
-    for start in range(0, len(numbers), DETAIL_BATCH_SIZE):
-        batch = numbers[start: start + DETAIL_BATCH_SIZE]
-        fetched, batch_failed = _read_batch(api, batch)
-        failed.extend(batch_failed)
-        for number, estimate in fetched.items():
-            entries[number] = _estimate_entry(
-                estimate, rows_by_number[number]
-            )
-    logger.info(
-        "Read %s estimate(s), %s failed", len(entries), len(failed)
-    )
-    return entries, failed
+class EstimateReader:
+    """Reads each estimate once, however many products its title matches."""
+
+    def __init__(self, api: PsvApi) -> None:
+        self._api = api
+        self._entries: Dict[str, Dict[str, Any]] = {}
+        self._failed: Dict[str, Dict[str, Any]] = {}
+
+    @property
+    def failed(self) -> List[Dict[str, Any]]:
+        return list(self._failed.values())
+
+    def read_batch(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Entries for one batch of grid rows, minus those that failed."""
+        by_number = {str(row.get("invoiceNumber")): row for row in rows}
+        unread = [
+            number
+            for number in by_number
+            if number not in self._entries and number not in self._failed
+        ]
+        if unread:
+            fetched, failed = _read_batch(self._api, unread)
+            for number, estimate in fetched.items():
+                self._entries[number] = _estimate_entry(
+                    estimate, by_number[number]
+                )
+            for failure in failed:
+                self._failed[failure["estimate_number"]] = failure
+        return [
+            self._entries[number]
+            for number in by_number
+            if number in self._entries
+        ]
 
 
 # ----------------------------------------------------------------------
@@ -440,26 +534,97 @@ def _job_mentions(job: Dict[str, Any], terms: List[str]) -> bool:
     )
 
 
+def _match_score(text: str, term: str) -> Tuple[int, int]:
+    """How well text names term: the phrase itself beats its words in any
+    order ("Banner - retractable, 33x80"), then longer terms win.
+    """
+    if _mentions(text, [term]):
+        return 2, len(term)
+    words = _normalize(text).split()
+    term_words = _normalize(term).split()
+    if term_words and all(
+        any(word.startswith(term_word) for word in words)
+        for term_word in term_words
+    ):
+        return 1, len(term)
+    return 0, 0
+
+
+def _sub_product_in(
+    text: str, sub_products: List[Dict[str, Any]]
+) -> Optional[str]:
+    best_name, best_score = None, (0, 0)
+    for sub_product in sub_products:
+        score = max(
+            _match_score(text, term) for term in sub_product["search_terms"]
+        )
+        if score > best_score:
+            best_name, best_score = sub_product["name"], score
+    return best_name
+
+
+def _tag_sub_product(
+    job: Dict[str, Any],
+    sub_products: List[Dict[str, Any]],
+    fallback: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Copy of job with "sub_product" set on it and on its parts. A
+    Multi-Part job without its own match takes its first matching part's.
+    """
+    own = _sub_product_in(job["description"], sub_products)
+    tagged = {**job, "sub_product": own}
+    if job.get("parts"):
+        tagged["parts"] = [
+            _tag_sub_product(part, sub_products, own)
+            for part in job["parts"]
+        ]
+        tagged["sub_product"] = own or next(
+            (
+                part["sub_product"]
+                for part in tagged["parts"]
+                if part["sub_product"]
+            ),
+            None,
+        )
+    tagged["sub_product"] = tagged["sub_product"] or fallback
+    return tagged
+
+
 def _product_view(
-    estimate: Dict[str, Any], terms: List[str]
+    estimate: Dict[str, Any], product: Dict[str, Any]
 ) -> Dict[str, Any]:
     """The estimate as seen for one product: only the jobs whose
-    description mentions it. A title like "Badges + roll up banner"
-    holds a badge job and a banner job, and each belongs to a different
-    product's memory.
+    description mentions it or one of its sub-products. A title like
+    "Badges + roll up banner" holds a badge job and a banner job, and
+    each belongs to a different product's memory.
 
     When no job description mentions the product (descriptions such as
     "Large Format" are common), every job is kept and marked
     "title_only": a single job is still that product, several can't be
-    told apart.
+    told apart. For the same reason the title only decides the
+    sub-product of a single job.
     """
-    jobs = estimate["requirements"]
-    matching = [job for job in jobs if _job_mentions(job, terms)]
+    sub_products = product[SUB_PRODUCTS_KEY]
+    jobs = [
+        _tag_sub_product(job, sub_products)
+        for job in estimate["requirements"]
+    ]
+    matching = [
+        job
+        for job in jobs
+        if job["sub_product"] or _job_mentions(job, product["search_terms"])
+    ]
+    requirements = matching or jobs
+    if len(jobs) == 1:
+        title_match = _sub_product_in(estimate["title"], sub_products)
+        requirements = [
+            _tag_sub_product(jobs[0], sub_products, title_match)
+        ]
     return {
         **estimate,
         "job_match": "description" if matching else "title_only",
         "jobs_total": len(jobs),
-        "requirements": matching or jobs,
+        "requirements": requirements,
     }
 
 
@@ -468,56 +633,82 @@ def _product_view(
 # ----------------------------------------------------------------------
 
 
+def _read_product(
+    reader: EstimateReader,
+    product: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """Newest estimates until every sub-product has `limit` of them.
+
+    Jobs of no known sub-product (sub_product null) are kept up to the
+    same limit; they never cause extra reads.
+    """
+    wanted = [sub["name"] for sub in product[SUB_PRODUCTS_KEY]] or [None]
+    counts: Counter = Counter()
+    kept = []
+    for start in range(0, len(rows), DETAIL_BATCH_SIZE):
+        if all(counts[name] >= limit for name in wanted):
+            break
+        batch = rows[start: start + DETAIL_BATCH_SIZE]
+        for entry in reader.read_batch(batch):
+            view = _product_view(entry, product)
+            found = {job["sub_product"] for job in view["requirements"]}
+            if any(counts[name] < limit for name in found):
+                counts.update(found)
+                kept.append(view)
+    logger.info(
+        "Product '%s': kept %s of %s candidate estimate(s), %s",
+        product["name"],
+        len(kept),
+        len(rows),
+        dict(counts),
+    )
+    return kept
+
+
 def _collect_product_memory(
     page: Page, task_payload: Dict[str, Any]
 ) -> FetchResult:
     products = products_of(task_payload)
     if not products:
         raise ValueError(f"'{PRODUCTS_KEY}' has no usable product names")
-    search = {
-        "limit": _limit_of(task_payload),
-        "date_from": _parse_date(task_payload.get(DATE_FROM_KEY),
-                                 DATE_FROM_KEY),
-        "date_to": _parse_date(task_payload.get(DATE_TO_KEY), DATE_TO_KEY),
-        "statuses": _statuses_of(task_payload),
-    }
+    limit = _limit_of(task_payload)
+    date_to = _parse_date(task_payload.get(DATE_TO_KEY), DATE_TO_KEY)
+    statuses = _statuses_of(task_payload)
     logger.info(
-        "Collecting product memory for %s product(s): %s",
+        "Collecting product memory for %s product(s), %s per sub-product",
         len(products),
-        search,
+        limit,
     )
 
     api = PsvApi(page)
-    rows_by_number: Dict[str, Dict[str, Any]] = {}
-    matches_by_product = []
+    reader = EstimateReader(api)
+    product_rows = []
     for product in products:
-        rows, total = _find_product_estimates(api, product, **search)
-        numbers = [str(row.get("invoiceNumber")) for row in rows]
-        for number, row in zip(numbers, rows):
-            rows_by_number.setdefault(number, row)
-        matches_by_product.append((product, numbers, total))
-
-    entries, failed = _read_estimates(api, rows_by_number)
-    product_rows = [
-        {
-            "product": product["name"],
-            "search_terms": product["search_terms"],
-            "total_matches": total,
-            "estimates": [
-                _product_view(entries[number], product["search_terms"])
-                for number in numbers
-                if number in entries
-            ],
-        }
-        for product, numbers, total in matches_by_product
-    ]
+        rows, total = _find_product_rows(
+            api,
+            product,
+            limit=limit,
+            date_from=product[DATE_FROM_KEY],
+            date_to=date_to,
+            statuses=statuses,
+        )
+        product_rows.append(
+            {
+                "product": product["name"],
+                "search_terms": product["search_terms"],
+                DATE_FROM_KEY: _iso(product[DATE_FROM_KEY]),
+                "total_matches": total,
+                "estimates": _read_product(reader, product, rows, limit),
+            }
+        )
     extra = {
-        DATE_FROM_KEY: _iso(search["date_from"]),
-        DATE_TO_KEY: _iso(search["date_to"]),
-        LIMIT_KEY: search["limit"],
-        STATUSES_KEY: search["statuses"],
+        DATE_TO_KEY: _iso(date_to),
+        LIMIT_KEY: limit,
+        STATUSES_KEY: statuses,
     }
-    return product_rows, failed, extra
+    return product_rows, reader.failed, extra
 
 
 def _iso(value: Optional[date]) -> Optional[str]:
