@@ -1,4 +1,5 @@
 import logging
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from playwright.sync_api import Page
@@ -29,6 +30,9 @@ STOCK_DETAILS_PATH = (
     "?stockId={}&lock=false&doDuplicate=false"
 )
 LIST_PAGE_SIZE = 100
+# PSV puts the Name filter into its database query unescaped, so a quote in
+# it (e.g. 24"x300') fails the list request with HTTP 500.
+NAME_QUOTES = re.compile(r"[\'\"]")
 
 STOCK_FILTER_KEY = "stock_filter"
 DETAILS_CONCURRENCY = 5
@@ -119,34 +123,66 @@ def _check_stock_filter(api: PsvApi, stock_filter: Optional[str]) -> None:
     )
 
 
+def _server_name_query(name_query: str) -> str:
+    """Return the longest quote-free run of name_query, safe to send PSV."""
+    runs = (run.strip() for run in NAME_QUOTES.split(name_query))
+    return max(runs, key=len, default="")
+
+
+def _name_contains(name: str, name_query: str) -> bool:
+    return " ".join(name_query.split()).casefold() in (
+        " ".join(name.split()).casefold()
+    )
+
+
 def _fetch_stock_list(
     api: PsvApi,
     stock_filter: Optional[str],
     estimator: str = "",
     name_query: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
+    # A name_query with quotes is searched by its longest quote-free run,
+    # and the results are then narrowed to names containing all of it.
+    server_query = _server_name_query(name_query) if name_query else None
+    if name_query and not server_query:
+        logger.info("Name query '%s' has no searchable text", name_query)
+        return []
     stocks: List[Dict[str, Any]] = []
     skip = 0
     while True:
         list_page = api.post(
             STOCK_LIST_PATH.format(estimator),
-            _list_request(skip, stock_filter, name_query=name_query),
+            _list_request(skip, stock_filter, name_query=server_query),
         )
         page_stocks = list_page["stockDefinitionList"]
         stocks.extend(page_stocks)
         skip += LIST_PAGE_SIZE
         total = list_page["currentTotalResultsCount"]
         if not page_stocks or skip >= total:
-            logger.info(
-                "Found %s '%s' stocks named like '%s' for estimator '%s' "
-                "(PSV reports %s)",
-                len(stocks),
-                stock_filter,
-                name_query or "",
-                estimator,
-                total,
-            )
-            return stocks
+            break
+    if name_query and server_query != name_query:
+        stocks = [
+            stock
+            for stock in stocks
+            if _name_contains(stock.get("name") or "", name_query)
+        ]
+        logger.info(
+            "Searched PSV for '%s' instead of '%s' (quotes), %s of %s match",
+            server_query,
+            name_query,
+            len(stocks),
+            total,
+        )
+    logger.info(
+        "Found %s '%s' stocks named like '%s' for estimator '%s' "
+        "(PSV reports %s)",
+        len(stocks),
+        stock_filter,
+        name_query or "",
+        estimator,
+        total,
+    )
+    return stocks
 
 
 def _fetch_stock_estimators(
