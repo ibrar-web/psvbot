@@ -21,12 +21,19 @@ from app.v1.modules.bot.pricing_fetch.stock_material_pricing import (
 logger = logging.getLogger(__name__)
 
 QUERY_KEY = "query"
+# How many stocks matched before the MAX_MATCHES cap; always sent.
+TOTAL_MATCHES_KEY = "total_matches"
+# Sent only when the full query matched nothing and the phrase fallback ran:
+# fuzzy is True and fuzzy_queries lists the phrases that matched (empty if
+# none did).
+FUZZY_KEY = "fuzzy"
+FUZZY_QUERIES_KEY = "fuzzy_queries"
 
-# Fuzzy fallback: words shorter than this match too many stocks to be useful.
-MIN_FUZZY_WORD_LENGTH = 3
-# Fuzzy matches are ranked by similarity and capped, since every returned
+# Matches are ranked by similarity and capped in total, since every returned
 # stock costs a (slow) details request.
-MAX_FUZZY_MATCHES = 25
+MAX_MATCHES = 30
+# Shorter phrases match too many unrelated stocks (e.g. "100%" alone).
+MIN_PHRASE_WORDS = 2
 # Separators PSV stock names use between words, e.g. "100# Gloss/Cover 12x18".
 WORD_SPLIT = re.compile(r"[\s/\\,;:|()\[\]_\-]+")
 
@@ -45,22 +52,23 @@ def _words_of(query: str) -> List[str]:
     return [word for word in WORD_SPLIT.split(query) if word]
 
 
-def _prefix_queries(query: str) -> List[str]:
-    # "80# Gloss Text White" -> "80# Gloss Text", "80# Gloss": drops the
-    # trailing words first, as names usually start with the most specific part.
+def _phrase_tiers(query: str) -> List[List[str]]:
+    """Return the query's shorter runs of consecutive words, by length.
+
+    Longest phrases come first, as they are the most specific. For
+    "Old Council Tree 100% Rag":
+    ["Old Council Tree 100%", "Council Tree 100% Rag"],
+    ["Old Council Tree", "Council Tree 100%", "Tree 100% Rag"],
+    ["Old Council", "Council Tree", "Tree 100%", "100% Rag"].
+    """
     words = query.split()
-    return [" ".join(words[:end]) for end in range(len(words) - 1, 1, -1)]
-
-
-def _word_queries(query: str) -> List[str]:
-    # Distinct words, longest (most distinctive) first.
-    seen, words = set(), []
-    for word in _words_of(query):
-        key = word.casefold()
-        if len(word) >= MIN_FUZZY_WORD_LENGTH and key not in seen:
-            seen.add(key)
-            words.append(word)
-    return sorted(words, key=len, reverse=True)
+    return [
+        [
+            " ".join(words[start:start + length])
+            for start in range(len(words) - length + 1)
+        ]
+        for length in range(len(words) - 1, MIN_PHRASE_WORDS - 1, -1)
+    ]
 
 
 def _similarity(query: str, name: str) -> float:
@@ -72,45 +80,42 @@ def _similarity(query: str, name: str) -> float:
     return 0.6 * word_score + 0.4 * ratio
 
 
-def _rank_fuzzy_matches(
-    query: str, stocks: Dict[int, Dict[str, Any]]
+def _rank_matches(
+    query: str, stocks: List[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
-    ranked = sorted(
-        stocks.values(),
+    """Return the distinct stocks, closest to the query first."""
+    unique_stocks = {stock["id"]: stock for stock in stocks}
+    return sorted(
+        unique_stocks.values(),
         key=lambda stock: _similarity(query, stock.get("name") or ""),
         reverse=True,
     )
-    if len(ranked) > MAX_FUZZY_MATCHES:
-        logger.info(
-            "Keeping the %s closest of %s fuzzy matches",
-            MAX_FUZZY_MATCHES,
-            len(ranked),
-        )
-    return ranked[:MAX_FUZZY_MATCHES]
 
 
 def _fuzzy_search(
     api: PsvApi, query: str
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Return (closest stocks, queries that matched) for a query PSV missed."""
-    for prefix in _prefix_queries(query):
-        stocks = _fetch_stock_list(api, None, name_query=prefix)
-        if stocks:
-            logger.info("Fuzzy: '%s' matched %s stocks", prefix, len(stocks))
-            by_id = {stock["id"]: stock for stock in stocks}
-            return _rank_fuzzy_matches(query, by_id), [prefix]
+    """Return (stocks, phrases that matched) for a query PSV missed.
 
-    # No shorter phrase matched, so gather what each word matches alone.
-    by_id: Dict[int, Dict[str, Any]] = {}
-    matched_queries = []
-    for word in _word_queries(query):
-        stocks = _fetch_stock_list(api, None, name_query=word)
-        if stocks:
-            logger.info("Fuzzy: '%s' matched %s stocks", word, len(stocks))
-            matched_queries.append(word)
-            for stock in stocks:
-                by_id.setdefault(stock["id"], stock)
-    return _rank_fuzzy_matches(query, by_id), matched_queries
+    Tries the longest phrases first and stops at the first length where any
+    phrase matches, keeping every phrase of that length that matched. Only
+    phrases of at least MIN_PHRASE_WORDS words are tried: single words such
+    as "100%" or "Old" match many unrelated stocks.
+    """
+    for phrases in _phrase_tiers(query):
+        stocks: List[Dict[str, Any]] = []
+        matched_phrases = []
+        for phrase in phrases:
+            phrase_stocks = _fetch_stock_list(api, None, name_query=phrase)
+            if phrase_stocks:
+                logger.info(
+                    "Fuzzy: '%s' matched %s stocks", phrase, len(phrase_stocks)
+                )
+                stocks.extend(phrase_stocks)
+                matched_phrases.append(phrase)
+        if matched_phrases:
+            return stocks, matched_phrases
+    return [], []
 
 
 def _search_stock_material(
@@ -131,20 +136,26 @@ def _search_stock_material(
     extra: Dict[str, Any] = {
         QUERY_KEY: query,
         "filters_cleared": filters_cleared,
-        "fuzzy": False,
-        "matched_queries": [query],
     }
+    matched_queries = [query]
     stocks = _fetch_stock_list(api, None, name_query=query)
     if not stocks:
         logger.info("No exact match for '%s', trying fuzzy search", query)
         stocks, matched_queries = _fuzzy_search(api, query)
-        extra.update(fuzzy=True, matched_queries=matched_queries)
-    if not stocks:
+        extra.update({FUZZY_KEY: True, FUZZY_QUERIES_KEY: matched_queries})
+
+    ranked = _rank_matches(query, stocks)
+    extra[TOTAL_MATCHES_KEY] = len(ranked)
+    if not ranked:
         logger.info("Fuzzy search found nothing for '%s'", query)
         return [], [], extra
+    if len(ranked) > MAX_MATCHES:
+        logger.info(
+            "Keeping the %s closest of %s matches", MAX_MATCHES, len(ranked)
+        )
 
     rows, failed = _fetch_stock_details(
-        api, stocks, None, name_queries=extra["matched_queries"]
+        api, ranked[:MAX_MATCHES], None, name_queries=matched_queries
     )
     return rows, failed, extra
 

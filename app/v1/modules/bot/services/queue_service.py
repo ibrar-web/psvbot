@@ -55,7 +55,10 @@ from app.v1.modules.bot.pricing_fetch.stock_material_pricing import (
     run_stock_material_refresh_flow,
 )
 from app.v1.modules.bot.pricing_fetch.stock_material_search import (
+    FUZZY_KEY,
+    FUZZY_QUERIES_KEY,
     QUERY_KEY,
+    TOTAL_MATCHES_KEY,
     run_stock_material_search_flow,
 )
 from app.v1.modules.bot.task_types import TaskType
@@ -1248,6 +1251,16 @@ async def _call_record_result(
         if task_type == TaskType.STOCK_MATERIAL_SEARCH.value:
             # The material name the stocks were searched for.
             payload[QUERY_KEY] = task_payload.get(QUERY_KEY)
+            # Stocks matched before the cap on how many are returned.
+            payload[TOTAL_MATCHES_KEY] = result.get(TOTAL_MATCHES_KEY, 0)
+            # Only present when the full query matched nothing and the
+            # phrase fallback ran; fuzzy_queries are the phrases that
+            # matched, empty if none did.
+            if FUZZY_KEY in result:
+                payload[FUZZY_KEY] = result[FUZZY_KEY]
+                payload[FUZZY_QUERIES_KEY] = result.get(
+                    FUZZY_QUERIES_KEY, []
+                )
     else:
         tenant_id = task_payload.get("tenant_id") or (
             task_payload.get("quote") or {}
